@@ -166,59 +166,95 @@ function str_(v) { return v === null || v === undefined ? '' : String(v); }
 function id_(v) { return String(v === null || v === undefined ? '' : v).trim(); }
 
 /* ---- Pulse storage -------------------------------------------------------
-   Pulse tab:          pulse_id | windowTitle | open date | closes date |
-                       questions | open_questions   (questions "|"-separated)
-   PulseResponses tab: userId | pulse id | timestamp | answers | note
-   answers is "{4;3;"text"}" — scale answers first, then quoted open answers,
-   matching the order the member app asks them in.
+   Same tabs and rules as the member app (its Code.js, "Pulse Check"):
+     PulseChecks    — id | title | opensAt | closesAt | groupId ("all" = everyone)
+     PulseQuestions — checkId | order | type (scale | open | choice) | text |
+                      required | options ("|"-separated)
+     PulseResponses — userId | pulse_id | … | answers | checkId | … | status
+   A question's id is "q" + order, and answers are stored under it, so an order
+   number is never changed or reused once a question exists. A check closes at
+   11:59 PM on its closing day whatever time the cell holds.
+
+   The old Pulse tab (one row, questions "|"-separated) is still read, so its
+   check-in and answers stay visible, but the member app ignores it now that
+   PulseChecks has rows; it is shown as an archived, read-only check.
    -------------------------------------------------------------------------- */
+
+const PULSE_CHECK_HEADERS = ['id', 'title', 'opensAt', 'closesAt', 'groupId'];
+const PULSE_QUESTION_HEADERS = ['checkId', 'order', 'type', 'text', 'required', 'options'];
+const PULSE_TYPES = ['scale', 'open', 'choice'];
+const PULSE_DEFAULT_OPTIONS = ['Yes', 'Maybe', 'No'];
 
 function splitQuestions_(v) {
   return String(v || '').split('|').map(q => q.trim()).filter(q => q !== '');
 }
 
+function endOfDay_(d) {
+  return d ? Utilities.parseDate(ymd_(d) + ' 23:59:59', tz_(), 'yyyy-MM-dd HH:mm:ss') : null;
+}
+
+/* Every question with its sheet row. Defaults match the member app: unknown
+   types are scale; scale and choice are required unless FALSE, open ones
+   optional unless TRUE; a choice needs 2–6 options, else Yes / Maybe / No. */
+function readPulseQuestions_() {
+  return readSheetAsMap('PulseQuestions').map((q, i) => {
+    const raw = String(q.type || '').trim().toLowerCase();
+    const type = PULSE_TYPES.indexOf(raw) !== -1 ? raw : 'scale';
+    const order = Number(q.order) || (i + 1);
+    const req = String(q.required).trim().toUpperCase();
+    const out = {
+      row: i + 2, checkId: id_(q.checkId), id: 'q' + order, order: order, type: type, text: str_(q.text).trim(),
+      required: type === 'open' ? req === 'TRUE' : req !== 'FALSE'
+    };
+    if (type === 'choice') {
+      const opts = splitQuestions_(q.options);
+      out.options = opts.length >= 2 ? opts.slice(0, 6) : PULSE_DEFAULT_OPTIONS.slice();
+    }
+    return out;
+  }).filter(q => q.checkId && q.text);
+}
+
 function readPulses_() {
-  return readRows_('Pulse').filter(r => id_(r.pulse_id) || id_(r.checkId || r.check_id) || str_(r.windowTitle)).map(r => {
-    const scale = splitQuestions_(r.questions).map(text => ({ text: text, type: 'scale' }));
-    const open = splitQuestions_(r.open_questions).map(text => ({ text: text, type: 'open' }));
+  const questions = readPulseQuestions_();
+  const checks = readRows_('PulseChecks').filter(r => id_(r.id)).map(r => {
+    const group = id_(r.groupId);
     return {
-      row: r.__row,
-      id: id_(r.pulse_id) || id_(r.checkId || r.check_id),
-      checkId: id_(r.checkId || r.check_id),
-      raw: r,
-      windowTitle: str_(r.windowTitle),
-      openAt: asDate_(r['open date']),
-      closeAt: asDate_(r['closes date']),
-      items: scale.concat(open)
+      row: r.__row, legacy: false, id: id_(r.id),
+      windowTitle: str_(r.title) || 'Pulse Check',
+      groupId: group.toLowerCase() === 'all' ? '' : group,
+      openAt: asDate_(r.opensAt), closeAt: endOfDay_(asDate_(r.closesAt)),
+      items: questions.filter(q => q.checkId === id_(r.id)).sort((a, b) => a.order - b.order)
     };
   });
+  const legacy = readRows_('Pulse').filter(r => id_(r.pulse_id) || str_(r.windowTitle)).map(r => ({
+    row: r.__row, legacy: true, id: id_(r.pulse_id) || 'legacy',
+    windowTitle: str_(r.windowTitle), groupId: '',
+    openAt: asDate_(r['open date']), closeAt: endOfDay_(asDate_(r['closes date'])),
+    items: splitQuestions_(r.questions).map(text => ({ type: 'scale', text: text, required: true }))
+      .concat(splitQuestions_(r.open_questions).map(text => ({ type: 'open', text: text, required: false })))
+      .map((q, i) => Object.assign(q, { id: 'q' + (i + 1), order: i + 1 }))
+  }));
+  return checks.concat(legacy);
 }
 
 function looksLikeTimestamp_(v) {
   return v instanceof Date || /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(String(v || ''));
 }
 
-/* PulseResponses, as the member app now writes it:
-     userId | pulse_id | timestamp | answers | checkId | note | status |
-     updatedAt | submittedAt
-   answers is JSON keyed by question: {"q1":4,…,"q6":"text"} — q1… follow the
-   order the app asks them in (scale questions first, then open ones).
-   checkId names the pulse check ("legacy-20260930" = the one closing on
-   2026-09-30). Rows migrated from the old layout keep their original
-   submission time under pulse_id, and have "{4;3;…}" answers if unmigrated,
-   so values are matched by header first and by shape as a fallback. */
-
+/* Which check a response belongs to: its pulse_id, else its checkId. Rows from
+   the old Pulse tab may carry "legacy-<close date>", or nothing but a time.
+   A row naming a check that no longer exists belongs to none — it must never
+   be credited to another one. */
 function pulseForResponse_(pulses, checkId, pulseIdCell, at) {
-  const key = id_(checkId) || (looksLikeTimestamp_(pulseIdCell) ? '' : id_(pulseIdCell));
-  if (key) {
-    const direct = pulses.find(p => p.checkId === key || p.id === key);
-    if (direct) return { pulse: direct, inferred: false };
-    const legacy = key.match(/^legacy-(\d{8})$/);
-    const byClose = legacy && pulses.find(p => p.closeAt && Utilities.formatDate(p.closeAt, tz_(), 'yyyyMMdd') === legacy[1]);
-    if (byClose) return { pulse: byClose, inferred: false };
+  const keys = [looksLikeTimestamp_(pulseIdCell) ? '' : id_(pulseIdCell), id_(checkId)].filter(k => k);
+  for (const key of keys) {
+    const direct = pulses.find(p => p.id === key);
+    if (direct) return direct;
   }
-  const hit = at && pulses.find(p => (!p.openAt || p.openAt <= at) && (!p.closeAt || at < p.closeAt));
-  return { pulse: hit || pulses[0] || null, inferred: true };
+  const old = pulses.filter(p => p.legacy);
+  if (keys.some(k => /^legacy-/.test(k))) return old[0] || null;
+  if (keys.length) return null;
+  return (at && old.find(p => (!p.openAt || p.openAt <= at) && (!p.closeAt || at <= p.closeAt))) || null;
 }
 
 function parsePulseResponseRows_(pulses) {
@@ -245,35 +281,33 @@ function parsePulseResponseRows_(pulses) {
     const stamp = [iTime, iPulse, iSubmitted].map(i => i === -1 ? '' : row[i]).find(v => looksLikeTimestamp_(v)) || row.find(v => looksLikeTimestamp_(v)) || '';
     const at = asDate_(stamp);
     const status = iStatus === -1 ? '' : String(row[iStatus] || '').trim().toLowerCase();
-    const match = pulses.length ? pulseForResponse_(pulses, iCheck === -1 ? '' : row[iCheck], iPulse === -1 ? '' : row[iPulse], at) : { pulse: null, inferred: true };
+    const pulse = pulseForResponse_(pulses, iCheck === -1 ? '' : row[iCheck], iPulse === -1 ? '' : row[iPulse], at);
     out.push({
-      row: r + 1, userId: userId, at: at, answersRaw: answersRaw,
-      note: iNote === -1 ? '' : str_(row[iNote]),
-      checkId: iCheck === -1 ? '' : id_(row[iCheck]),
-      status: status,
-      pulseId: match.pulse ? match.pulse.id : '',
-      inferred: match.inferred,
-      // Drafts or other non-final states are not counted as submitted.
-      readable: !!userId && !!answersRaw && (!status || status === 'submitted')
+      row: r + 1, userId: userId, at: at, answersRaw: answersRaw, status: status,
+      ref: (iPulse === -1 || looksLikeTimestamp_(row[iPulse]) ? '' : id_(row[iPulse])) || (iCheck === -1 ? '' : id_(row[iCheck])),
+      pulseId: pulse ? pulse.id : '',
+      readable: !!userId && !!answersRaw,
+      // Anything but "submitted" is an autosaved draft the member has not sent.
+      submitted: !status || status === 'submitted'
     });
   }
   return out;
 }
 
+/* One response per member and check: a sent one beats a draft, then the latest. */
 function readPulseResponses_(pulses) {
   const byKey = {};
-  parsePulseResponseRows_(pulses).filter(r => r.readable).forEach(r => {
-    // A member who submitted twice counts once, with their latest answers.
+  parsePulseResponseRows_(pulses).filter(r => r.readable && r.pulseId).forEach(r => {
     const key = r.pulseId + '|' + r.userId;
     const prev = byKey[key];
-    if (!prev || (r.at && (!prev.at || r.at > prev.at))) byKey[key] = r;
+    const newer = !prev || (r.submitted !== prev.submitted ? r.submitted : !!r.at && (!prev.at || r.at > prev.at));
+    if (newer) byKey[key] = r;
   });
   return Object.keys(byKey).map(k => byKey[k]);
 }
 
 /* Read-only check, run from the editor: logs how the console reads
-   PulseResponses — skipped rows, which pulse check each row counts for, and
-   rows whose answers don't match that check's questions. */
+   PulseResponses — skipped rows, and rows whose check no longer exists. */
 function inspectPulseData() {
   const report = pulseDataReport_();
   Logger.log(JSON.stringify(report, null, 2));
@@ -283,29 +317,17 @@ function inspectPulseData() {
 function pulseDataReport_() {
   const pulses = readPulses_();
   const rows = parsePulseResponseRows_(pulses);
-  const seen = {};
+  const kept = readPulseResponses_(pulses);
   return {
-    header: ((sheetValues_('PulseResponses') || [[]])[0]).map(x => String(x).trim()),
     rows: rows.length,
-    skippedRows: rows.filter(r => !r.readable).map(r => ({ row: r.row, status: r.status, hasUser: !!r.userId, hasAnswers: !!r.answersRaw })),
-    rowsMatchedByTime: rows.filter(r => r.readable && r.inferred).map(r => r.row),
-    pulses: pulses.map(p => {
-      const mine = rows.filter(r => r.readable && r.pulseId === p.id);
-      return {
-        id: p.id, checkId: p.checkId, title: p.windowTitle, questions: p.items.length,
-        responses: mine.length, members: new Set(mine.map(r => r.userId)).size,
-        answerCountMismatchRows: mine.filter(r => answerCount_(r.answersRaw) !== p.items.length).map(r => r.row)
-      };
-    }),
-    duplicateSubmissions: rows.filter(r => r.readable).filter(r => {
-      const k = r.pulseId + '|' + r.userId; if (seen[k]) return true; seen[k] = true; return false;
-    }).map(r => r.row)
+    unreadableRows: rows.filter(r => !r.readable).map(r => r.row),
+    rowsWithNoCheck: rows.filter(r => r.readable && !r.pulseId).map(r => ({ row: r.row, check: r.ref })),
+    pulses: pulses.map(p => ({
+      id: p.id, title: p.windowTitle, archived: p.legacy, questions: p.items.length,
+      submitted: kept.filter(r => r.pulseId === p.id && r.submitted).length,
+      started: kept.filter(r => r.pulseId === p.id && !r.submitted).length
+    }))
   };
-}
-
-function answerCount_(raw) {
-  const obj = parseAnswerJson_(raw);
-  return obj ? Object.keys(obj).length : parseAnswerTokens_(raw).length;
 }
 
 function parseAnswerJson_(raw) {
@@ -336,13 +358,12 @@ function parseAnswerTokens_(raw) {
   return tokens;
 }
 
+/* Answers in item order: 1–5 for scale, text otherwise; null / "" = not answered. */
 function parseAnswers_(raw, items) {
   const obj = parseAnswerJson_(raw);
-  const values = obj ? Object.keys(obj).map(k => obj[k]) : null;
   const tokens = obj ? null : parseAnswerTokens_(raw);
   return items.map((it, k) => {
-    // JSON answers are keyed q1…; fall back to key order if the keys differ.
-    const t = obj ? (('q' + (k + 1)) in obj ? obj['q' + (k + 1)] : values[k]) : tokens[k];
+    const t = obj ? obj[it.id] : tokens[k];
     if (it.type === 'scale') {
       const n = parseInt(t, 10);
       return n >= 1 && n <= 5 ? n : null;
@@ -464,7 +485,7 @@ const ADMIN_CACHE_CHUNK = 90000;   // CacheService allows 100 KB per value
 
 function adminCacheKey_(ctx) {
   const gen = PropertiesService.getScriptProperties().getProperty('ADMIN_DATA_GEN') || '0';
-  return 'admdata_' + gen + '_' + ctx.role + '_' + (ctx.role === 'admin' ? 'all' : ctx.groupId);
+  return 'admdata2_' + gen + '_' + ctx.role + '_' + (ctx.role === 'admin' ? 'all' : ctx.groupId);
 }
 
 function bumpAdminDataGen_() {
@@ -534,22 +555,24 @@ function adminData_(ctx) {
   const memberGroup = {};
   allMembers.forEach(m => { memberGroup[m.userId] = m.groupId; });
 
-  const pulseRows = readPulses_();
+  const pulseRows = readPulses_().filter(p => !scopedToGroup || !p.groupId || p.groupId === ctx.groupId);
   const responses = readPulseResponses_(pulseRows);
   const pulses = pulseRows.map(p => {
-    const all = responses.filter(r => r.pulseId === p.id).map(r => ({
-      userId: r.userId, groupId: memberGroup[r.userId] || '', at: r.at ? r.at.getTime() : 0,
-      answers: parseAnswers_(r.answersRaw, p.items)
-    }));
-    const mine = scopedToGroup ? all.filter(r => r.groupId === ctx.groupId) : all;
-    const out = {
-      id: p.id, row: p.row, windowTitle: p.windowTitle, items: p.items,
+    const all = responses.filter(r => r.pulseId === p.id);
+    const mine = scopedToGroup ? all.filter(r => memberGroup[r.userId] === ctx.groupId) : all;
+    const at = r => r.at ? r.at.getTime() : 0;
+    return {
+      id: p.id, legacy: p.legacy, windowTitle: p.windowTitle, groupId: p.groupId,
+      items: p.items.map(q => ({ id: q.id, type: q.type, text: q.text, required: q.required, options: q.options || [] })),
       openDate: ymd_(p.openAt), openTime: hm_(p.openAt), closeDate: ymd_(p.closeAt), closeTime: hm_(p.closeAt),
       openMs: p.openAt ? p.openAt.getTime() : 0, closeMs: p.closeAt ? p.closeAt.getTime() : 0,
-      submitted: mine.map(r => ({ userId: r.userId, at: r.at, answers: r.answers })),
+      submitted: mine.filter(r => r.submitted).map(r => ({ userId: r.userId, at: at(r), answers: parseAnswers_(r.answersRaw, p.items) })),
+      // Drafts: how far they got, never what they wrote — it has not been sent.
+      started: mine.filter(r => !r.submitted).map(r => ({
+        userId: r.userId, at: at(r), answered: parseAnswers_(r.answersRaw, p.items).filter(a => a !== null && a !== '').length
+      })),
       responseCount: all.length
     };
-    return out;
   }).sort((a, b) => b.openMs - a.openMs);
 
   return {
@@ -814,53 +837,105 @@ function adminDeleteItem(token, kind, row, expectTitle) {
   });
 }
 
-function pulseRowById_(sheet, id) {
+/* ---- Pulse writes: always PulseChecks / PulseQuestions --------------------- */
+
+function editablePulse_(id) {
   const p = readPulses_().find(x => x.id === String(id));
   if (!p) throw new Error('Pulse check not found. Reload and try again.');
-  return p.row;
+  if (p.legacy) throw new Error('This pulse check is archived and can no longer be edited.');
+  return p;
+}
+
+/* Dates get an explicit date format: the member app only reads a cell as a
+   date when it is formatted as one. */
+function writePulseDates_(sheet, row, openAt, closeAt) {
+  const map = headerMap_(sheet);
+  sheet.getRange(row, map.opensAt).setNumberFormat('yyyy-mm-dd hh:mm').setValue(openAt);
+  sheet.getRange(row, map.closesAt).setNumberFormat('yyyy-mm-dd').setValue(closeAt);
 }
 
 function adminSavePulse(token, id, d) {
-  let newId = null;
   return adminCall_(token, 'pulse', () => {
     const title = str_(d.windowTitle).trim();
     const openAt = parseLocal_(d.openDate, d.openTime || '00:00');
-    const closeAt = parseLocal_(d.closeDate, d.closeTime || '23:59');
-    if (!title || !openAt || !closeAt) throw new Error('Title, open and close are required.');
-    if (closeAt <= openAt) throw new Error('Close time must be after the open time.');
-    const sheet = sheetWithHeaders_('Pulse', ['pulse_id', 'windowTitle', 'open date', 'closes date', 'questions', 'open_questions']);
-    const values = { windowTitle: title, 'open date': openAt, 'closes date': closeAt };
-    if (id) {
-      writeByHeader_(sheet, pulseRowById_(sheet, id), values);
+    const closeAt = parseLocal_(d.closeDate, '00:00');
+    if (!title || !openAt || !closeAt) throw new Error('Title, open and close dates are required.');
+    if (d.closeDate < d.openDate) throw new Error('The closing date must be on or after the opening date.');
+    const existing = id ? editablePulse_(id) : null;
+    const sheet = sheetWithHeaders_('PulseChecks', PULSE_CHECK_HEADERS);
+    let row, pulseId;
+    if (existing) {
+      row = existing.row; pulseId = existing.id;
+      writeByHeader_(sheet, row, { title: title });
     } else {
-      const maxId = readPulses_().reduce((m, p) => Math.max(m, parseInt(p.id, 10) || 0), 0);
-      newId = String(maxId + 1);
-      values.pulse_id = maxId + 1;
-      values.questions = '';
-      values.open_questions = '';
-      appendByHeader_(sheet, values);
+      // An id with answers under it is never handed out again, even after a delete.
+      const pulses = readPulses_();
+      const taken = pulses.map(p => p.id).concat(readPulseQuestions_().map(q => q.checkId), parsePulseResponseRows_(pulses).map(r => r.ref));
+      const base = 'pulse_' + d.openDate.replace(/-/g, '');
+      pulseId = base;
+      for (let n = 2; taken.indexOf(pulseId) !== -1; n++) pulseId = base + '_' + n;
+      row = sheet.getLastRow() + 1;
+      writeByHeader_(sheet, row, { id: pulseId, title: title, groupId: 'all' });
     }
-    return { pulseId: newId || String(id) };
+    writePulseDates_(sheet, row, openAt, closeAt);
+    clearSheetMemo_();
+    return { pulseId: pulseId };
   });
 }
 
-function adminSaveQuestions(token, id, items) {
+function pulseHasAnswer_(pulse, qid) {
+  return parsePulseResponseRows_(readPulses_()).some(r => {
+    if (r.pulseId !== pulse.id) return false;
+    const a = parseAnswerJson_(r.answersRaw);
+    return !!a && qid in a;
+  });
+}
+
+/* qid null adds a question at the end. */
+function adminSaveQuestion(token, id, qid, d) {
   return adminCall_(token, 'pulse', () => {
-    const sheet = sheetWithHeaders_('Pulse', ['pulse_id', 'windowTitle', 'open date', 'closes date', 'questions', 'open_questions']);
-    const clean = (items || []).map(it => ({ text: str_(it.text).replace(/\|/g, '/').trim(), type: it.type === 'open' ? 'open' : 'scale' }))
-      .filter(it => it.text);
-    writeByHeader_(sheet, pulseRowById_(sheet, id), {
-      questions: clean.filter(it => it.type === 'scale').map(it => it.text).join('|'),
-      open_questions: clean.filter(it => it.type === 'open').map(it => it.text).join('|')
-    });
+    const pulse = editablePulse_(id);
+    const text = str_(d.text).trim();
+    if (!text) throw new Error('Write the question first.');
+    if (PULSE_TYPES.indexOf(d.type) === -1) throw new Error('Unknown answer type.');
+    const options = d.type === 'choice' ? (d.options || []).map(o => str_(o).replace(/\|/g, '/').trim()).filter(o => o) : [];
+    if (d.type === 'choice' && (options.length < 2 || options.length > 6 || new Set(options).size !== options.length)) {
+      throw new Error('A choice question needs 2 to 6 different options.');
+    }
+    const sheet = sheetWithHeaders_('PulseQuestions', PULSE_QUESTION_HEADERS);
+    const values = { type: d.type, text: text, required: d.required ? 'TRUE' : 'FALSE', options: options.join('|') };
+    if (qid) {
+      const q = pulse.items.find(x => x.id === String(qid));
+      if (!q) throw new Error('This question changed in the sheet. Reload and try again.');
+      const changed = q.type !== d.type || (q.type === 'choice' && q.options.join('|') !== options.join('|'));
+      if (changed && pulseHasAnswer_(pulse, q.id)) throw new Error('Members have already answered this question, so only its wording can change.');
+      writeByHeader_(sheet, q.row, values);
+    } else {
+      // Past the highest number ever used here, answers to deleted questions included.
+      const used = pulse.items.map(q => q.order);
+      parsePulseResponseRows_(readPulses_()).filter(r => r.pulseId === pulse.id).forEach(r => {
+        Object.keys(parseAnswerJson_(r.answersRaw) || {}).forEach(k => { if (/^q\d+$/.test(k)) used.push(Number(k.slice(1))); });
+      });
+      writeByHeader_(sheet, sheet.getLastRow() + 1, Object.assign({ checkId: pulse.id, order: Math.max(0, ...used) + 1 }, values));
+    }
   });
 }
 
-/* Removes the pulse's row only; its responses stay in PulseResponses. */
+/* Answers already given stay in PulseResponses. */
+function adminDeleteQuestion(token, id, qid) {
+  return adminCall_(token, 'pulse', () => {
+    const q = editablePulse_(id).items.find(x => x.id === String(qid));
+    if (!q) throw new Error('This question changed in the sheet. Reload and try again.');
+    ss_().getSheetByName('PulseQuestions').deleteRow(q.row);
+  });
+}
+
+/* Removes the check and its questions; its responses stay in PulseResponses. */
 function adminDeletePulse(token, id) {
   return adminCall_(token, 'pulse', () => {
-    const sheet = ss_().getSheetByName('Pulse');
-    if (!sheet) throw new Error('Sheet not found.');
-    sheet.deleteRow(pulseRowById_(sheet, id));
+    const p = editablePulse_(id);
+    const qs = ss_().getSheetByName('PulseQuestions');
+    p.items.map(q => q.row).sort((a, b) => b - a).forEach(r => qs.deleteRow(r));
+    ss_().getSheetByName('PulseChecks').deleteRow(p.row);
   });
 }

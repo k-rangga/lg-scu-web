@@ -106,8 +106,11 @@ window.__appScriptRan = true;
     ann: { title: "", tag: "", time: "", imgUrl: "", detail: "" },
     res: { title: "", group: "", fileUrl: "" },
     ev: { title: "", group: "", date: "", start: "19:00", end: "", location: "", detail: "", link: "" },
-    q: { text: "", type: "scale" },
+    q: { text: "", type: "scale", required: true, options: ["Yes", "Maybe", "No"] },
   };
+  // Choice answers: Yes / Maybe / No read as green / amber / grey, anything else in order.
+  const CHOICE_COL = ["#2f76f4", "#8fbcff", "#b45309", "#15803d", "#8b98ac", "#1c3249"];
+  const choiceCol = (opt, i) => ({ yes: "#15803d", maybe: "#d99a1c", no: "#8b98ac" })[String(opt).toLowerCase()] || CHOICE_COL[i % CHOICE_COL.length];
   const SC = ["#d94545", "#f0a8a8", "#dfe5ec", "#8fbcff", "#2f76f4"], SCT = ["#ffffff", "#7a1f1f", "#333d4a", "#123a7a", "#ffffff"], SCL = ["1 · Not at all", "2", "3 · Somewhat", "4", "5 · Very"];
   // Built from parts: Apps Script strips slash-star comments when serving,
   // and would treat a literal image-slash-star as the start of one.
@@ -283,7 +286,7 @@ window.__appScriptRan = true;
       const openSingle = c => this.open("ev", c.row, Object.assign({}, empty.ev, c), c.title);
       const openBulk = st => st.n > 1 ? this.setState({ evPanel: "", drawer: { kind: "ev", idx: -2, bulk: st.copies, draft: Object.assign({}, empty.ev, st.copies[0]) }, grpOpen: false }) : openSingle(st.copies[0]);
       const delSet = st => this.startDelete(st.copies, st.n > 1 ? `Deleted ${st.n} events` : "Event deleted");
-      const openPulseEdit = p => this.open("pulse", p.id, { windowTitle: p.windowTitle, openDate: p.openDate, openTime: p.openTime || "08:00", closeDate: p.closeDate, closeTime: p.closeTime || "21:00" });
+      const openPulseEdit = p => this.open("pulse", p.id, { windowTitle: p.windowTitle, openDate: p.openDate, openTime: p.openTime || "08:00", closeDate: p.closeDate });
       const delPulse = p => { if (!this.state.busy && confirm(`Delete "${p.windowTitle}"?`)) this.mutate("adminDeletePulse", [p.id], "Pulse check deleted"); };
 
       const I = {
@@ -371,8 +374,8 @@ window.__appScriptRan = true;
             </div>
             <div style="flex:0 0 170px;display:flex;align-items:center;">${groupChip("All members", "pulse", st === "closed")}</div>
             <div style="display:flex;gap:4px;margin-left:auto;">
-              ${!M.ro && iconBtn(I.edit, "Edit pulse check", false, () => openPulseEdit(p))}
-              ${!M.ro && iconBtn(I.trash, "Delete pulse check", true, () => delPulse(p))}
+              ${!M.ro && !p.legacy && iconBtn(I.edit, "Edit pulse check", false, () => openPulseEdit(p))}
+              ${!M.ro && !p.legacy && iconBtn(I.trash, "Delete pulse check", true, () => delPulse(p))}
             </div>
           </div>
         </div>`;
@@ -606,11 +609,13 @@ window.__appScriptRan = true;
       const evTime = e => !e.date ? "Not set" : fmtDay(e.date) + (e.start ? " · " + fmt12(e.start) + (e.end ? "–" + fmt12(e.end) : "") : "");
       const evPast = e => { const ms = wallMs(e.date, e.end || e.start || "23:59", tz); return !isNaN(ms) && ms < NOW; };
       const scoped = g => g && g !== "all" ? members.filter(m => m.group === g) : members;
+      // Who a check is for: everyone, or the one group it targets.
+      const targets = (p, g) => scoped(g).filter(m => !p.groupId || m.groupId === p.groupId);
       const stats = (p, g) => {
-        const ms = scoped(g), ids = new Set(ms.map(m => m.userId));
-        const total = ms.length, done = p.submitted.filter(s => ids.has(s.userId)).length;
+        const ms = targets(p, g), ids = new Set(ms.map(m => m.userId));
+        const total = ms.length, done = p.submitted.filter(s => ids.has(s.userId)).length, started = p.started.filter(s => ids.has(s.userId)).length;
         const scheduled = !!p.openMs && p.openMs > NOW;
-        return { total, done, left: total - done, scheduled, open: !scheduled && (!p.closeMs || p.closeMs > NOW) };
+        return { total, done, started, none: total - done - started, left: total - done, scheduled, open: !scheduled && (!p.closeMs || p.closeMs > NOW) };
       };
 
       const sec = S.section, q = S.query.trim().toLowerCase();
@@ -635,7 +640,7 @@ window.__appScriptRan = true;
         pulses: [["all", "All"], ["open", "Open"], ["closed", "Closed"]],
         verse: [["all", "Verse"]], module: [["all", "All"]],
       };
-      const childSubs = cur ? [...(ro ? [] : [["questions", `Questions (${cur.items.length})`]]), ["overview", "Overview"], ["notfilled", `Not filled in (${cs.left})`], ["submitted", `Submitted (${cs.done})`]] : [];
+      const childSubs = cur ? [...(ro ? [] : [["questions", `Questions (${cur.items.length})`]]), ["overview", "Overview"], ["submitted", `Submitted (${cs.done})`], ["started", `Started, not sent (${cs.started})`], ["notfilled", `Not started (${cs.none})`]] : [];
       const subtabs = (view.startsWith("p-") ? childSubs : subsBy[view] || []).map(([id, label]) => {
         const on = S.sub === id;
         return { label: label.toUpperCase(), onClick: () => this.setState({ sub: id, query: "", sort: null }),
@@ -648,16 +653,16 @@ window.__appScriptRan = true;
       const del = (label, fn, args, msg) => { if (!busy && confirm(`Delete "${label}"?`)) this.mutate(fn, args, msg); };
       const memberMap = Object.fromEntries(members.map(m => [m.userId, m]));
       const A = !ro || sec !== "pulse", inScope = uid => !leader || (memberMap[uid] && memberMap[uid].group === leader);
-      const saveItems = (items, msg, patch) => this.mutate("adminSaveQuestions", [cur.id, items], msg, patch);
 
       const cfgBy = {
         module: { grid: "minmax(240px,2.6fr) 130px minmax(150px,1.2fr) 110px 110px 150px", heads: [["THEME", "theme"], ["MODULE", "module"], ["DATES", "start"], ["PROMPTS", null], ["STATUS", null], ["", null]] },
         ann: { grid: "minmax(240px,2.6fr) 130px minmax(140px,1.2fr) 110px 150px", heads: [["TITLE", "title"], ["TAG", "tag"], ["CREATED", null], ["IMAGE", null], ["", null]] },
         events: { grid: "minmax(220px,2.2fr) 150px minmax(190px,1.3fr) minmax(130px,1fr) 110px 150px", heads: [["EVENT", "title"], ["GROUP", "group"], ["WHEN", "date"], ["LOCATION", "location"], ["STATUS", null], ["", null]] },
         res: { grid: `minmax(200px,2fr) ${resGroupCol}px minmax(140px,1fr) 150px`, heads: [["TITLE", "title"], ["MODULE GROUP", "group"], ["LINK", null], ["", null]] },
-        pulses: { grid: "minmax(220px,2.2fr) minmax(150px,1.2fr) minmax(150px,1.2fr) minmax(150px,1.1fr) 120px 100px" + (ro ? "" : " 150px"), heads: [["PULSE CHECK", "windowTitle"], ["OPENS", "openMs"], ["CLOSES", "closeMs"], ["SUBMITTED", "done"], ["NOT FILLED IN", "left"], ["STATUS", null], ...(ro ? [] : [["", null]])] },
+        pulses: { grid: "minmax(220px,2.2fr) minmax(150px,1.2fr) minmax(150px,1.2fr) minmax(150px,1.1fr) 120px 100px" + (ro ? "" : " 150px"), heads: [["PULSE CHECK", "windowTitle"], ["OPENS", "openMs"], ["CLOSES", "closeMs"], ["SUBMITTED", "done"], ["NOT SENT", "left"], ["STATUS", null], ...(ro ? [] : [["", null]])] },
         "p-questions": { grid: "60px minmax(300px,4fr) 130px 150px", heads: [["#", null], ["QUESTION", "text"], ["TYPE", "type"], ["", null]] },
         "p-notfilled": { grid: "minmax(240px,2fr) minmax(160px,1.2fr) minmax(200px,1.4fr)", heads: [["NAME", "name"], ["GROUP", "group"], ["EMAIL", "email"]] },
+        "p-started": { grid: "minmax(240px,2fr) minmax(160px,1.2fr) minmax(150px,1fr) minmax(180px,1.2fr)", heads: [["NAME", "name"], ["GROUP", "group"], ["ANSWERED", "answered"], ["LAST SAVED", "at"]] },
         "p-submitted": { grid: "minmax(240px,2fr) minmax(160px,1.2fr) minmax(180px,1.2fr) 120px", heads: [["NAME", "name"], ["GROUP", "group"], ["SUBMITTED", "at"], ["", null]] },
       };
       const cfg = cfgBy[view] || cfgBy.ann;
@@ -674,22 +679,27 @@ window.__appScriptRan = true;
       if (view === "res") rows = D0.res.slice().sort((a, b) => resGroups.indexOf(a.group || "Ungrouped") - resGroups.indexOf(b.group || "Ungrouped")).map(r => ({ key: r.row, o: r, match: [r.title, r.group, r.fileUrl].join(" "), keep: true, hasActions: A, editLabel: "Edit",
         cells: [P(r.title, detect(r.fileUrl)), r.group ? B(r.group, "#cae7ff", "#2f76f4") : M("Ungrouped"), { text: host(r.fileUrl), href: r.fileUrl, isLink: true }],
         onEdit: stop(() => this.open("res", r.row, Object.assign({}, empty.res, r), r.title)), onDelete: stop(() => del(r.title, "adminDeleteItem", ["res", r.row, r.title], "Resource deleted")) }));
+      const groupNameOf = gid => (D0.groups.find(g => g.id === gid) || {}).name || gid;
       if (view === "pulses") rows = D0.pulses.map(p => {
         const st = stats(p, leader), n = p.items.length, pct = st.total ? Math.round(st.done / st.total * 100) : 0;
         const go = () => this.setState({ pulseId: p.id, sub: ro ? "overview" : "questions", query: "", sort: null, ovGroup: "all" });
-        return { key: p.id, o: Object.assign({}, p, { done: st.done, left: st.left }), match: p.windowTitle, keep: S.sub === "all" || (S.sub === "open") === st.open, hasActions: !ro, editLabel: "View", onRow: go,
-          cells: [P(p.windowTitle, `${n} ${n === 1 ? "question" : "questions"} · ~${Math.max(1, Math.ceil(n * 30 / 60))} min`), T(fmtDt(p.openMs)), T(fmtDt(p.closeMs)),
+        return { key: p.id, o: Object.assign({}, p, { done: st.done, left: st.left }), match: p.windowTitle, keep: S.sub === "all" || (S.sub === "open") === st.open, hasActions: !ro && !p.legacy, editLabel: "View", onRow: go,
+          cells: [P(p.windowTitle, `${p.legacy ? "Archived · " : ""}${p.groupId ? groupNameOf(p.groupId) + " · " : ""}${n} ${n === 1 ? "question" : "questions"} · ~${Math.max(1, Math.ceil(n * 30 / 60))} min`), T(fmtDt(p.openMs)), T(fmtDt(p.closeMs)),
             { isProgress: true, text: `${st.done} / ${st.total}`, barStyle: { width: pct + "%", height: "100%", borderRadius: 100, background: st.left ? "#2f76f4" : "#15803d" } },
             st.left ? B(`${st.left} ${st.left === 1 ? "member" : "members"}`, "#fdecec", "#d94545") : B("All in", "#e6f4ea", "#15803d"),
             st.scheduled ? B("Scheduled", "#cae7ff", "#2f76f4") : st.open ? B("Open", "#e6f4ea", "#15803d") : B("Closed", "#f0f2f7", "#5b6b86")],
           onEdit: stop(go), onDelete: stop(() => del(p.windowTitle, "adminDeletePulse", [p.id], "Pulse check deleted")) };
       });
-      if (view === "p-questions") rows = cur.items.map((it, i) => ({ key: i, o: it, match: it.text, keep: true, hasActions: A, editLabel: "Edit",
-        cells: [M(String(i + 1)), P(it.text), it.type === "scale" ? B("Scale", "#cae7ff", "#2f76f4") : B("Open", "#f0f2f7", "#333d4a")],
-        onEdit: stop(() => this.open("q", i, Object.assign({}, it))),
-        onDelete: stop(() => { if (!busy && confirm(`Delete "${it.text}"?`)) saveItems(cur.items.filter((_, j) => j !== i), "Question deleted"); }) }));
-      if (view === "p-notfilled") { const done = new Set(cur.submitted.map(s => s.userId));
-        rows = scoped(leader).filter(m => !done.has(m.userId)).map(m => ({ key: m.userId, o: m, match: [m.name, m.group, m.email].join(" "), keep: true, hasActions: false, cells: [P(m.name), T(m.group), M(m.email)] })); }
+      const TYPE_BADGE = { scale: ["Scale", "#cae7ff", "#2f76f4"], open: ["Written", "#f0f2f7", "#333d4a"], choice: ["Choice", "#fff4e0", "#b45309"] };
+      if (view === "p-questions") rows = cur.items.map((it, i) => ({ key: it.id, o: it, match: it.text, keep: true, hasActions: A && !cur.legacy, editLabel: "Edit",
+        cells: [M(String(i + 1)), P(it.text, (it.type === "choice" ? it.options.join(" / ") + " · " : "") + (it.required ? "Required" : "Optional")), B(...TYPE_BADGE[it.type])],
+        onEdit: stop(() => this.open("q", i, { id: it.id, text: it.text, type: it.type, required: it.required, options: it.options.length ? it.options.slice() : empty.q.options.slice() })),
+        onDelete: stop(() => del(it.text, "adminDeleteQuestion", [cur.id, it.id], "Question deleted")) }));
+      if (view === "p-notfilled") { const seen = new Set(cur.submitted.concat(cur.started).map(s => s.userId));
+        rows = targets(cur, leader).filter(m => !seen.has(m.userId)).map(m => ({ key: m.userId, o: m, match: [m.name, m.group, m.email].join(" "), keep: true, hasActions: false, cells: [P(m.name), T(m.group), M(m.email)] })); }
+      if (view === "p-started") rows = cur.started.filter(s => inScope(s.userId)).map(s => { const m = memberMap[s.userId] || { name: "User " + s.userId, group: "", email: "" };
+        return { key: s.userId, o: Object.assign({}, m, { at: s.at, answered: s.answered }), match: [m.name, m.group].join(" "), keep: true, hasActions: false,
+          cells: [P(m.name), T(m.group), T(`${s.answered} of ${cur.items.length}`), M(fmtDt(s.at))] }; });
       if (view === "p-submitted") rows = cur.submitted.filter(s => inScope(s.userId)).map(s => { const m = memberMap[s.userId] || { name: "User " + s.userId, group: "", email: "" };
         return { key: s.userId, o: Object.assign({}, m, { at: s.at }), match: [m.name, m.group].join(" "), keep: true, hasActions: false, onRow: () => this.open("resp", -1, { userId: s.userId, at: s.at }),
           cells: [P(m.name), T(m.group), M(fmtDt(s.at)), { isBadge: true, text: "View answers ›", badgeStyle: { alignSelf: "flex-end", fontSize: 13, fontWeight: 600, color: "#2f76f4" } }] }; });
@@ -710,18 +720,19 @@ window.__appScriptRan = true;
         module: ["No modules yet", "Add a module to show it on members' Home screen."],
         ann: ["No announcements yet", "Create one to show it on members' Home screen."], events: ["No events", "Add an event so members can plan ahead."], res: ["No resources yet", "Add a link members can open from Resources."],
         pulses: ["No pulse checks yet", ro ? "An admin can create one." : "Create one, then add its questions."], "p-questions": ["No questions yet", "Add questions for this pulse check."],
-        "p-notfilled": ["Everyone has filled it in", "All members have submitted this pulse check."], "p-submitted": ["No responses yet", "Members who submit will appear here."],
+        "p-notfilled": ["Everyone has started", "No one is left who hasn't opened a first answer."], "p-started": ["No unsent answers", "Members who answer but don't send will appear here."], "p-submitted": ["No responses yet", "Members who submit will appear here."],
       };
-      const nouns = { module: ["module", "modules"], ann: ["announcement", "announcements"], events: ["event", "events"], res: ["resource", "resources"], pulses: ["pulse check", "pulse checks"], "p-questions": ["question", "questions"], "p-notfilled": ["member not filled in", "members not filled in"], "p-submitted": ["response", "responses"] }[view] || ["", ""];
+      const nouns = { module: ["module", "modules"], ann: ["announcement", "announcements"], events: ["event", "events"], res: ["resource", "resources"], pulses: ["pulse check", "pulse checks"], "p-questions": ["question", "questions"], "p-notfilled": ["member not started", "members not started"], "p-started": ["member started", "members started"], "p-submitted": ["response", "responses"] }[view] || ["", ""];
 
-      const strip = cur ? { canEdit: !ro,
-        edit: () => this.open("pulse", cur.id, { windowTitle: cur.windowTitle, openDate: cur.openDate || "", openTime: cur.openTime || "08:00", closeDate: cur.closeDate, closeTime: cur.closeTime || "21:00" }),
+      const strip = cur ? { canEdit: !ro && !cur.legacy,
+        edit: () => this.open("pulse", cur.id, { windowTitle: cur.windowTitle, openDate: cur.openDate || "", openTime: cur.openTime || "08:00", closeDate: cur.closeDate }),
         stats: [
           { label: "Status", value: cs.scheduled ? "Scheduled" : cs.open ? "Open" : "Closed", valueStyle: { fontSize: 15, fontWeight: 600, color: cs.scheduled ? "#2f76f4" : cs.open ? "#15803d" : "#5b6b86" } },
           { label: "Opens", value: fmtDt(cur.openMs), valueStyle: { fontSize: 15, color: "#333d4a" } },
           { label: "Closes", value: fmtDt(cur.closeMs), valueStyle: { fontSize: 15, color: "#333d4a" } },
           { label: "Submitted", value: `${cs.done} of ${cs.total} ${leader ? "in your group" : "members"}`, valueStyle: { fontSize: 15, color: "#333d4a" } },
-          { label: "Not filled in", value: cs.left ? `${cs.left} ${cs.left === 1 ? "member" : "members"}` : "None", valueStyle: { fontSize: 15, fontWeight: 600, color: cs.left ? "#d94545" : "#15803d" } },
+          { label: "Started, not sent", value: String(cs.started), valueStyle: { fontSize: 15, fontWeight: 600, color: cs.started ? "#b45309" : "#333d4a" } },
+          { label: "Not started", value: cs.none ? `${cs.none} ${cs.none === 1 ? "member" : "members"}` : "None", valueStyle: { fontSize: 15, fontWeight: 600, color: cs.none ? "#d94545" : "#15803d" } },
           { label: "Est. time", value: `~${Math.max(1, Math.ceil(cur.items.length * 30 / 60))} min`, valueStyle: { fontSize: 15, color: "#333d4a" } },
         ] } : null;
 
@@ -754,13 +765,17 @@ window.__appScriptRan = true;
         };
         r.readAsDataURL(f);
       };
+      const setOptions = fn => this.setState(s => ({ drawer: Object.assign({}, s.drawer, { draft: Object.assign({}, s.drawer.draft, { options: fn(s.drawer.draft.options) }) }) }));
       const set = {}; ["theme", "module", "note", "start", "title", "tag", "detail", "fileUrl", "group", "text", "windowTitle", "openDate", "openTime", "closeDate", "closeTime", "date", "start", "end", "location", "link"].forEach(f => { set[f] = e => setD({ [f]: e.target.value }); });
       const kind = Dr && Dr.kind, bulk = Dr && Dr.bulk, editing = Dr && (!!bulk || (kind === "pulse" ? Dr.idx != null : Dr.idx >= 0));
       const today = todayYmd(NOW, tz);
       const modProblem = kind === "mod" ? moduleProblem(d, D0.modules.filter(m => m.row !== Dr.idx), today) : "";
       const modInRange = kind === "mod" && !!d.start && !!d.end && d.start <= today && today <= d.end;
-      const windowBad = kind === "pulse" && !!(d.openDate && d.closeDate) && `${d.openDate}T${d.openTime || "00:00"}` >= `${d.closeDate}T${d.closeTime || "23:59"}`;
-      const invalid = !Dr || kind === "resp" ? true : kind === "mod" ? !d.theme.trim() || !d.module.trim() || !d.start || !d.end || !!modProblem : kind === "ann" ? !d.title.trim() : kind === "ev" ? !d.title.trim() || !d.date || !d.group : kind === "res" ? !d.title.trim() || !d.fileUrl.trim() || !String(d.group || "").trim() : kind === "q" ? !d.text.trim() : !d.windowTitle.trim() || !d.openDate || !d.closeDate || windowBad;
+      const windowBad = kind === "pulse" && !!(d.openDate && d.closeDate) && d.closeDate < d.openDate;
+      const clash = kind === "pulse" && d.openDate && d.closeDate && !windowBad ? D0.pulses.find(p => !p.legacy && p.id !== Dr.idx && p.openDate <= d.closeDate && d.openDate <= p.closeDate) : null;
+      const qOptions = kind === "q" && d.type === "choice" ? d.options.map(o => o.trim()).filter(Boolean) : [];
+      const qOptionsBad = kind === "q" && d.type === "choice" && (qOptions.length < 2 || new Set(qOptions).size !== qOptions.length);
+      const invalid = !Dr || kind === "resp" ? true : kind === "mod" ? !d.theme.trim() || !d.module.trim() || !d.start || !d.end || !!modProblem : kind === "ann" ? !d.title.trim() : kind === "ev" ? !d.title.trim() || !d.date || !d.group : kind === "res" ? !d.title.trim() || !d.fileUrl.trim() || !String(d.group || "").trim() : kind === "q" ? !d.text.trim() || qOptionsBad : !d.windowTitle.trim() || !d.openDate || !d.closeDate || windowBad;
       const saveDrawer = () => {
         if (invalid || busy) return;
         const close = () => ({ drawer: null });
@@ -773,9 +788,7 @@ window.__appScriptRan = true;
         } else if (kind === "ann" || kind === "res" || kind === "ev") {
           this.mutate("adminSaveItem", [kind, editing ? Dr.idx : -1, Dr.expect || "", d], ({ ann: "Announcement ", res: "Resource ", ev: "Event " })[kind] + (editing ? "updated" : "published"), close);
         } else if (kind === "q") {
-          const it = { text: d.text.trim().replace(/\|/g, "/"), type: d.type }, items = cur.items.slice();
-          if (editing) items[Dr.idx] = it; else items.push(it);
-          saveItems(items, editing ? "Question updated" : "Question added", close);
+          this.mutate("adminSaveQuestion", [cur.id, editing ? d.id : null, { text: d.text, type: d.type, required: d.required, options: qOptions }], editing ? "Question updated" : "Question added", close);
         } else if (editing) {
           this.mutate("adminSavePulse", [Dr.idx, d], "Pulse check updated", close);
         } else {
@@ -791,8 +804,8 @@ window.__appScriptRan = true;
         ann: ["New announcement", () => this.open("ann", -1, Object.assign({}, empty.ann, { tag: S.sub !== "all" ? S.sub : "" }))],
         res: ["New resource", () => this.open("res", -1, Object.assign({}, empty.res))],
         events: ["New event", () => this.open("ev", -1, Object.assign({}, empty.ev, { group: S.sub !== "all" ? S.sub : "" }))],
-        pulses: ["New pulse check", () => this.open("pulse", null, { windowTitle: "", openDate: todayYmd(NOW, tz), openTime: "08:00", closeDate: "", closeTime: "21:00" })],
-        "p-questions": ["New question", () => this.open("q", -1, Object.assign({}, empty.q))],
+        pulses: ["New pulse check", () => this.open("pulse", null, { windowTitle: "", openDate: todayYmd(NOW, tz), openTime: "08:00", closeDate: "" })],
+        "p-questions": ["New question", () => this.open("q", -1, Object.assign({}, empty.q, { options: empty.q.options.slice() }))],
       };
 
       // Overview board
@@ -812,6 +825,15 @@ window.__appScriptRan = true;
             return { num: qi + 1, text: it.text, isScale: true, stat: n ? avg.toFixed(1) : "—", statSub: "avg of 5",
               segs: cnt.map((c, i) => { const pct = n ? c / n * 100 : 0; return { label: pct >= 8 ? Math.round(pct) + "%" : "", title: `${SCL[i]}: ${c} (${Math.round(pct)}%)`,
                 style: { width: pct + "%", background: SC[i], color: SCT[i], fontSize: 12, fontWeight: 600, display: pct ? "flex" : "none", alignItems: "center", justifyContent: "center", overflow: "hidden", whiteSpace: "nowrap" } }; }) };
+          }
+          if (it.type === "choice") {
+            // An answer whose option was since renamed in the sheet still gets counted.
+            const opts = [...new Set(it.options.concat(subs.map(s => s.answers[qi]).filter(Boolean)))];
+            const groupsOf = opts.map((o, i) => ({ label: o, color: choiceCol(o, i), who: subs.filter(s => s.answers[qi] === o).map(s => nameOf(s.userId) || "Unknown member").sort((a, b) => a.localeCompare(b)) }));
+            const n = groupsOf.reduce((x, g) => x + g.who.length, 0);
+            return { num: qi + 1, text: it.text, isChoice: true, stat: String(n), statSub: n === 1 ? "answer" : "answers", choices: groupsOf,
+              segs: groupsOf.map(g => { const pct = n ? g.who.length / n * 100 : 0; return { label: pct >= 8 ? Math.round(pct) + "%" : "", title: `${g.label}: ${g.who.length} (${Math.round(pct)}%)`,
+                style: { width: pct + "%", background: g.color, color: "#ffffff", fontSize: 12, fontWeight: 600, display: pct ? "flex" : "none", alignItems: "center", justifyContent: "center", overflow: "hidden", whiteSpace: "nowrap" } }; }) };
           }
           const answers = subs.map(s => ({ text: s.answers[qi] || "", who: nameOf(s.userId) || "Unknown member" })).filter(a => a.text);
           return { num: qi + 1, text: it.text, isScale: false, stat: String(answers.length), statSub: answers.length === 1 ? "answer" : "answers", answers };
@@ -839,9 +861,9 @@ window.__appScriptRan = true;
       const roleLabel = leader ? "Mentor · " + leader : "Admin";
       const isTable = sec !== "verse" && sec !== "events" && view !== "p-overview";
       const evPage = sec === "events" ? this.eventsModel(D0, tz, NOW, ro, fmtDt) : null;
-      const showNew = (!ro || sec !== "pulse") && !!newBy[view];
-      const page = { title: cur ? cur.windowTitle : titleBy[sec], crumb: cur ? "Pulse Check" : "", searchPh: view === "p-notfilled" || view === "p-submitted" ? "Search members" : `Search ${nouns[1]}` };
-      const qNote = kind === "q" && cur && cur.responseCount > 0;
+      const showNew = (!ro || sec !== "pulse") && !!newBy[view] && !(cur && cur.legacy);
+      const page = { title: cur ? cur.windowTitle : titleBy[sec], crumb: cur ? "Pulse Check" : "", searchPh: view === "p-notfilled" || view === "p-started" || view === "p-submitted" ? "Search members" : `Search ${nouns[1]}` };
+      const qLocked = kind === "q" && editing && !!cur && cur.responseCount > 0;
 
       return html`
       <div style="min-height:100vh;display:flex;">
@@ -921,10 +943,17 @@ window.__appScriptRan = true;
                         <div style="font-size:12px;color:#8b98ac;white-space:nowrap;">${bq.statSub}</div>
                       </div>
                     </div>
-                    ${bq.isScale ? html`
+                    ${bq.isScale || bq.isChoice ? html`
                       <div style="display:flex;height:34px;border-radius:8px;overflow:hidden;background:#f4f6f9;margin-left:38px;">
                         ${bq.segs.map((sg, i) => html`<div key=${i} title=${sg.title} style=${sg.style}>${sg.label}</div>`)}
-                      </div>` : html`
+                      </div>
+                      ${bq.isChoice && html`<div style="display:flex;flex-direction:column;gap:8px;margin-left:38px;">
+                        ${bq.choices.map(g => html`<div key=${g.label} style="display:flex;gap:10px;align-items:baseline;font-size:14px;line-height:1.45;">
+                          <span style=${{ width: 12, height: 12, borderRadius: 3, background: g.color, flexShrink: 0, alignSelf: "center" }}></span>
+                          <span style="font-weight:600;color:#111820;flex:0 0 auto;min-width:80px;">${g.label} · ${g.who.length}</span>
+                          <span style="color:#5b6b86;min-width:0;">${g.who.join(", ") || "—"}</span>
+                        </div>`)}
+                      </div>`}` : html`
                       <div style="display:flex;flex-direction:column;gap:8px;margin-left:38px;">
                         ${bq.answers.map((an, i) => html`<div key=${i} style="display:flex;gap:12px;align-items:baseline;padding:10px 12px;background:#f9fbfd;border-radius:8px;">
                           <div style="flex:1;min-width:0;font-size:14px;color:#333d4a;line-height:1.45;white-space:pre-wrap;">${an.text}</div>
@@ -1138,15 +1167,30 @@ window.__appScriptRan = true;
             ${kind === "q" && html`
               <${Field} label="Answer type">
                 <div style="display:flex;gap:4px;padding:4px;background:#f4f6f9;border-radius:10px;">
-                  ${[["scale", "Scale", "Rating answer"], ["open", "Open", "Written answer"]].map(([id, label, sub]) => html`
-                    <button key=${id} onClick=${() => setD({ type: id })} style=${{ flex: 1, display: "flex", flexDirection: "column", alignItems: "center", gap: 2, padding: "10px 8px", borderRadius: 8, background: d.type === id ? "#ffffff" : "transparent", color: d.type === id ? "#2f76f4" : "#5b6b86", boxShadow: d.type === id ? "0 1px 3px rgba(5,28,44,.12)" : "none" }}>
+                  ${[["scale", "Scale", "Rating answer"], ["choice", "Choice", "Pick one"], ["open", "Written", "Own words"]].map(([id, label, sub]) => html`
+                    <button key=${id} disabled=${qLocked} onClick=${() => setD({ type: id, required: id !== "open" })} style=${{ flex: 1, opacity: qLocked && d.type !== id ? .45 : 1, display: "flex", flexDirection: "column", alignItems: "center", gap: 2, padding: "10px 8px", borderRadius: 8, background: d.type === id ? "#ffffff" : "transparent", color: d.type === id ? "#2f76f4" : "#5b6b86", boxShadow: d.type === id ? "0 1px 3px rgba(5,28,44,.12)" : "none" }}>
                       <span style="font-size:14px;font-weight:600;">${label}</span>
                       <span style="font-size:12px;opacity:.75;">${sub}</span>
                     </button>`)}
                 </div>
               </${Field}>
               <${Field} label="Question"><textarea value=${d.text} onInput=${set.text} rows="4" placeholder="e.g. How connected do you feel to your group?" style=${AREA}></textarea></${Field}>
-              <div style="font-size:13px;color:#8b98ac;line-height:1.5;">Scale questions are always asked first, then open ones.${qNote ? ` ${cur.responseCount} ${cur.responseCount === 1 ? "member has" : "members have"} already answered — changing the questions can mix up their saved answers.` : ""}</div>
+              ${d.type === "choice" && html`<${Field} label="Options">
+                ${d.options.map((o, i) => html`<div key=${i} style="display:flex;gap:8px;align-items:center;">
+                  <input value=${o} disabled=${qLocked} onInput=${e => { const v = e.target.value; setOptions(os => os.map((x, j) => j === i ? v : x)); }} placeholder=${"Option " + (i + 1)} style=${INPUT + "flex:1;min-width:0;"} />
+                  ${!qLocked && d.options.length > 2 && html`<button class="hov-soft" onClick=${() => setOptions(os => os.filter((_, j) => j !== i))} aria-label=${"Remove option " + (i + 1)} style="width:32px;height:32px;border-radius:50%;color:#8b98ac;font-size:18px;">×</button>`}
+                </div>`)}
+                ${!qLocked && d.options.length < 6 && html`<button onClick=${() => setOptions(os => os.concat([""]))} style="align-self:flex-start;height:36px;padding:0 14px;border-radius:100px;background:#f4f6f9;color:#2f76f4;font-size:13px;font-weight:600;">+ Add option</button>`}
+                ${qOptionsBad && html`<div style="font-size:13px;color:#d94545;">Add at least 2 different options.</div>`}
+              </${Field}>`}
+              <${Field} label="Must be answered">
+                <div style="display:flex;gap:6px;">
+                  <button onClick=${() => setD({ required: true })} style=${chip(!!d.required)}>Required</button>
+                  <button onClick=${() => setD({ required: false })} style=${chip(!d.required)}>Optional</button>
+                </div>
+                ${d.type === "open" && d.required && html`<div style="font-size:13px;color:#b45309;">Members can't send the check-in until they write something here.</div>`}
+              </${Field}>
+              <div style="font-size:13px;color:#8b98ac;line-height:1.5;">${qLocked ? "Members have already started this check-in, so the answer type and options can't change." : "Members see questions in the order they were added."}</div>
             `}
 
             ${kind === "resp" && resp && html`
@@ -1172,11 +1216,10 @@ window.__appScriptRan = true;
               <${Field} label="Closes">
                 <div style="display:flex;gap:10px;flex-wrap:wrap;">
                   <input type="date" value=${d.closeDate} onInput=${set.closeDate} style=${INPUT + "flex:1 1 160px;"} />
-                  <input type="time" value=${d.closeTime} onInput=${set.closeTime} style=${INPUT + "flex:1 1 120px;"} />
                 </div>
-                ${windowBad && html`<div style="font-size:13px;color:#d94545;">Close time must be after the open time.</div>`}
+                ${windowBad && html`<div style="font-size:13px;color:#d94545;">The closing date must be on or after the opening date.</div>`}
               </${Field}>
-              <div style="font-size:13px;color:#8b98ac;line-height:1.5;">Times are in ${tz}.${!editing ? " You'll add questions on the next screen." : ""}</div>
+              <div style="font-size:13px;color:#8b98ac;line-height:1.5;">Closes at 11:59 PM on that day (${tz}).${editing ? "" : " It goes to every group."}${clash ? ` It overlaps with "${clash.windowTitle}" — while both are open, members only see the one that closes first.` : ""}${!editing ? " You'll add questions on the next screen." : ""}</div>
             `}
           </div>
           <div style="display:flex;justify-content:flex-end;gap:10px;padding:16px 24px;border-top:1px solid #e4ebf2;">
